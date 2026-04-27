@@ -1,0 +1,17 @@
+{
+  "output_file": "test_capture.pcap",
+  "total_packets": 51,
+  "normal_queries": 50,
+  "tunnel_queries": 1,
+  "encoding": "base64",
+  "original_message": "这是一个秘密消息，通过DNS隧道传输！Secret message transmitted via DNS tunnel! @#$%^&*()",
+  "message_length": 71,
+  "tunnel_domain": "tunnel.evil.com",
+  "normal_domains_sample": [
+    "www.reddit.com",
+    "www.baidu.com",
+    "www.amazon.com",
+    "www.twitter.com",
+    "www.youtube.com"
+  ]
+}
