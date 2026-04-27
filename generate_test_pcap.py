@@ -51,11 +51,13 @@ class TestPCAPGenerator:
         
         # 隧道域名（用于模拟DNS隧道）
         # 使用简单的二级域名，这样分析工具可以正确识别
+        # 固定使用第一个域名，方便验证
         self.tunnel_domains = [
             'evil.com',
             'exfiltrate.io',
             'stealthy.net'
         ]
+        self.default_tunnel_domain = self.tunnel_domains[0]
         
         # 测试字符串（将被编码到子域名中）
         self.test_message = "这是一个秘密消息，通过DNS隧道传输！Secret message transmitted via DNS tunnel! @#$%^&*()"
@@ -264,13 +266,18 @@ class TestPCAPGenerator:
         print(f"正在生成DNS隧道查询（编码方式: {encoding}）...")
         print(f"原始消息: {tunnel_message[:100]}...")
         
+        # 固定使用默认隧道域名，方便验证
+        used_tunnel_domain = self.default_tunnel_domain
+        
         tunnel_packets, used_encoding = self.generate_tunnel_queries(
             message=tunnel_message,
             base_time=base_time + 5,  # 比正常查询晚5秒开始
+            tunnel_domain=used_tunnel_domain,  # 固定域名
             encoding=encoding
         )
         
         print(f"生成了 {len(tunnel_packets)} 个隧道查询")
+        print(f"使用隧道域名: {used_tunnel_domain}")
         
         # 混合所有数据包并按时间排序
         all_packets = normal_packets + tunnel_packets
@@ -295,7 +302,7 @@ class TestPCAPGenerator:
             'encoding': used_encoding,
             'original_message': tunnel_message,
             'message_length': len(tunnel_message),
-            'tunnel_domain': self.tunnel_domains[0] if self.tunnel_domains else 'tunnel.evil.com',
+            'tunnel_domain': used_tunnel_domain,
             'normal_domains_sample': random.sample(self.normal_domains, min(5, len(self.normal_domains)))
         }
         

@@ -338,7 +338,8 @@ class DNSTunnelAnalyzer:
                 most_common = length_counter.most_common(5)
                 
                 # 计算长度的方差（固定长度的方差小）
-                variance = 0.0
+                # 单查询时方差无意义，设置为None或一个特殊值
+                variance = None
                 if len(all_lengths) > 1:
                     mean = avg_length
                     variance = sum((l - mean) ** 2 for l in all_lengths) / len(all_lengths)
@@ -348,38 +349,45 @@ class DNSTunnelAnalyzer:
                 near_max_ratio = near_max_count / len(all_lengths) if all_lengths else 0
                 
                 # 长度分布异常需要满足查询量门槛
-                # 1. 固定长度模式：方差小 且 查询数 >= min_query_threshold
-                # 2. 接近最大长度：近最大长度比例高 且 查询数 >= min_query_threshold
-                # 对于单查询，只有近最大长度比例100%才可疑
+                # 1. 多个查询时：方差小 或 近最大长度比例高
+                # 2. 单查询时：只检查近最大长度比例，不计算方差
                 is_suspicious_length = False
                 suspicious_reason = None
                 
                 if total_queries >= self.min_query_threshold:
                     # 多个查询时
-                    if variance < 5.0 and len(all_lengths) > 3:
+                    # 方差有意义时才检查固定长度模式
+                    if variance is not None and variance < 5.0 and len(all_lengths) > 3:
                         is_suspicious_length = True
                         suspicious_reason = '固定长度模式'
                     if near_max_ratio > 0.3:
                         is_suspicious_length = True
                         suspicious_reason = '接近最大长度标签' if suspicious_reason is None else suspicious_reason + ' + 接近最大长度标签'
                 else:
-                    # 单查询时，只有所有标签都接近最大长度才可疑
+                    # 单查询时，不计算方差，只检查是否有接近最大长度的标签
+                    # 单查询时方差无意义，不应该用来判断异常
                     if near_max_ratio == 1.0 and near_max_count >= 1:
                         is_suspicious_length = True
                         suspicious_reason = '单查询多标签接近最大长度'
+                
+                # 准备stats字典，单查询时方差为None
+                stats_dict = {
+                    'avg_length': avg_length,
+                    'max_length': max_length,
+                    'near_max_count': near_max_count,
+                    'near_max_ratio': near_max_ratio,
+                    'total_queries': total_queries
+                }
+                if variance is not None:
+                    stats_dict['variance'] = variance
+                else:
+                    stats_dict['variance'] = 'N/A (单查询)'
                 
                 length_results[domain_key] = {
                     'length_distribution': dict(length_counter),
                     'most_common_lengths': most_common,
                     'subdomain_info': subdomain_info,
-                    'stats': {
-                        'avg_length': avg_length,
-                        'max_length': max_length,
-                        'variance': variance,
-                        'near_max_count': near_max_count,
-                        'near_max_ratio': near_max_ratio,
-                        'total_queries': total_queries
-                    },
+                    'stats': stats_dict,
                     'suspicious': is_suspicious_length,
                     'suspicious_reason': suspicious_reason
                 }
@@ -778,6 +786,7 @@ class DNSTunnelAnalyzer:
                     'domain': domain,
                     'suspicion_score': session.get('suspicion_score', 0),
                     'subdomain_sequence': all_subdomains,
+                    'subdomain_count': len(all_subdomains),
                     'decoded_results': decoded_results,
                     'query_count': len(sorted_queries)
                 }
@@ -1191,7 +1200,14 @@ def main():
     parser.add_argument('-v', '--verbose', action='store_true',
                         help='显示详细分析信息')
     
-    args = parser.parse_args()
+    # 使用 parse_known_args 检测未知参数
+    args, unknown_args = parser.parse_known_args()
+    
+    # 检查是否有未知参数
+    if unknown_args:
+        print(f"错误: 未知参数: {', '.join(unknown_args)}")
+        print(f"\n使用 --help 查看可用参数")
+        return 1
     
     # 检查scapy
     if not HAS_SCAPY:
