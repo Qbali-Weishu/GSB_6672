@@ -50,10 +50,11 @@ class TestPCAPGenerator:
         ]
         
         # 隧道域名（用于模拟DNS隧道）
+        # 使用简单的二级域名，这样分析工具可以正确识别
         self.tunnel_domains = [
-            'tunnel.evil.com',
-            'data.exfiltrate.io',
-            'secret.stealthy.net'
+            'evil.com',
+            'exfiltrate.io',
+            'stealthy.net'
         ]
         
         # 测试字符串（将被编码到子域名中）

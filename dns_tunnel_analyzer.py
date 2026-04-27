@@ -23,16 +23,25 @@ except ImportError:
 class DNSTunnelAnalyzer:
     """DNS隧道分析器"""
     
-    def __init__(self, entropy_threshold: float = 3.5, frequency_threshold: float = 10.0):
+    def __init__(self, entropy_threshold: float = 3.8, frequency_threshold: float = 15.0,
+                 min_query_threshold: int = 2, printable_char_ratio: float = 0.7,
+                 required_anomaly_indicators: int = 2):
         """
         初始化分析器
         
         参数:
-            entropy_threshold: 熵值阈值，高于此值视为可疑
-            frequency_threshold: 频率阈值（查询/分钟），高于此值视为可疑
+            entropy_threshold: 熵值阈值，高于此值视为可疑（默认3.8，比默认更严格）
+            frequency_threshold: 频率阈值（查询/分钟），高于此值视为可疑（默认15，更严格）
+            min_query_threshold: 最低查询数门槛，低于此数不判断异常（默认2）
+            printable_char_ratio: 可打印字符比例阈值（默认0.7，70%以上可打印字符）
+            required_anomaly_indicators: 需要同时触发的异常指标数量（默认2，更严格）
         """
         self.entropy_threshold = entropy_threshold
         self.frequency_threshold = frequency_threshold
+        self.min_query_threshold = min_query_threshold
+        self.printable_char_ratio = printable_char_ratio
+        self.required_anomaly_indicators = required_anomaly_indicators
+        
         self.dns_queries = []
         self.domain_sessions = defaultdict(list)
         self.analysis_results = {}
@@ -235,11 +244,28 @@ class DNSTunnelAnalyzer:
                 
                 # 统计高于阈值的数量
                 high_entropy_count = sum(1 for e in entropies if e > self.entropy_threshold)
+                high_entropy_ratio = high_entropy_count / len(entropies) if entropies else 0
                 
                 # 计算长度分布
                 lengths = [e['length'] for e in subdomain_entropies]
                 avg_length = sum(lengths) / len(lengths)
                 max_length = max(lengths)
+                
+                # 熵值异常需要满足查询量门槛
+                # 1. 平均熵值超过阈值 且 查询数 >= min_query_threshold
+                # 2. 或者高熵查询比例超过50% 且 高熵查询数 >= min_query_threshold
+                is_suspicious_entropy = False
+                total_queries = len(queries)
+                
+                if total_queries >= self.min_query_threshold:
+                    # 多个查询时，平均熵值高或高熵比例高都可疑
+                    if avg_entropy > self.entropy_threshold or high_entropy_ratio > 0.5:
+                        is_suspicious_entropy = True
+                else:
+                    # 单查询时，需要熵值显著高于阈值（更严格）
+                    # 单查询的高熵可能是巧合，所以需要更高的阈值
+                    if max_entropy > self.entropy_threshold + 0.5:  # 单查询时要求更高
+                        is_suspicious_entropy = True
                 
                 entropy_results[domain_key] = {
                     'subdomain_entropies': subdomain_entropies,
@@ -249,12 +275,13 @@ class DNSTunnelAnalyzer:
                         'max_entropy': max_entropy,
                         'min_entropy': min_entropy,
                         'high_entropy_count': high_entropy_count,
-                        'high_entropy_ratio': high_entropy_count / len(entropies) if entropies else 0,
+                        'high_entropy_ratio': high_entropy_ratio,
                         'avg_length': avg_length,
                         'max_length': max_length,
-                        'total_queries': len(queries)
+                        'total_queries': total_queries
                     },
-                    'suspicious': avg_entropy > self.entropy_threshold or high_entropy_count > 0
+                    'suspicious': is_suspicious_entropy,
+                    'suspicious_reason': '高熵值' if is_suspicious_entropy else None
                 }
         
         return entropy_results
@@ -305,6 +332,7 @@ class DNSTunnelAnalyzer:
                 # 计算统计信息
                 avg_length = sum(all_lengths) / len(all_lengths)
                 max_length = max(all_lengths)
+                total_queries = len(queries)
                 
                 # 检查是否有固定长度模式
                 most_common = length_counter.most_common(5)
@@ -317,6 +345,28 @@ class DNSTunnelAnalyzer:
                 
                 # 检查是否有接近63字符的标签（DNS最大标签长度）
                 near_max_count = sum(1 for l in all_lengths if l >= 50)
+                near_max_ratio = near_max_count / len(all_lengths) if all_lengths else 0
+                
+                # 长度分布异常需要满足查询量门槛
+                # 1. 固定长度模式：方差小 且 查询数 >= min_query_threshold
+                # 2. 接近最大长度：近最大长度比例高 且 查询数 >= min_query_threshold
+                # 对于单查询，只有近最大长度比例100%才可疑
+                is_suspicious_length = False
+                suspicious_reason = None
+                
+                if total_queries >= self.min_query_threshold:
+                    # 多个查询时
+                    if variance < 5.0 and len(all_lengths) > 3:
+                        is_suspicious_length = True
+                        suspicious_reason = '固定长度模式'
+                    if near_max_ratio > 0.3:
+                        is_suspicious_length = True
+                        suspicious_reason = '接近最大长度标签' if suspicious_reason is None else suspicious_reason + ' + 接近最大长度标签'
+                else:
+                    # 单查询时，只有所有标签都接近最大长度才可疑
+                    if near_max_ratio == 1.0 and near_max_count >= 1:
+                        is_suspicious_length = True
+                        suspicious_reason = '单查询多标签接近最大长度'
                 
                 length_results[domain_key] = {
                     'length_distribution': dict(length_counter),
@@ -327,10 +377,11 @@ class DNSTunnelAnalyzer:
                         'max_length': max_length,
                         'variance': variance,
                         'near_max_count': near_max_count,
-                        'near_max_ratio': near_max_count / len(all_lengths) if all_lengths else 0,
-                        'total_queries': len(queries)
+                        'near_max_ratio': near_max_ratio,
+                        'total_queries': total_queries
                     },
-                    'suspicious': (variance < 5.0 and len(all_lengths) > 5) or near_max_count > 0
+                    'suspicious': is_suspicious_length,
+                    'suspicious_reason': suspicious_reason
                 }
         
         return length_results
@@ -397,6 +448,23 @@ class DNSTunnelAnalyzer:
                 max_interval = 0
                 variance = 0
             
+            total_queries = len(queries)
+            
+            # 频率异常需要满足查询量门槛
+            is_suspicious_frequency = False
+            suspicious_reason = None
+            
+            if total_queries >= self.min_query_threshold:
+                if queries_per_minute > self.frequency_threshold:
+                    is_suspicious_frequency = True
+                    suspicious_reason = '高查询频率'
+                if variance < 0.5 and len(intervals) > 3:
+                    is_suspicious_frequency = True
+                    if suspicious_reason:
+                        suspicious_reason += ' + 固定查询间隔'
+                    else:
+                        suspicious_reason = '固定查询间隔'
+            
             frequency_results[domain_key] = {
                 'time_span_seconds': time_span if sorted_queries else 0,
                 'queries_per_second': queries_per_second,
@@ -408,10 +476,11 @@ class DNSTunnelAnalyzer:
                     'min_interval_seconds': min_interval,
                     'max_interval_seconds': max_interval,
                     'interval_variance': variance,
-                    'total_queries': len(queries),
+                    'total_queries': total_queries,
                     'unique_source_ips': len(src_ip_counts)
                 },
-                'suspicious': queries_per_minute > self.frequency_threshold or (variance < 0.5 and len(intervals) > 5)
+                'suspicious': is_suspicious_frequency,
+                'suspicious_reason': suspicious_reason
             }
         
         return frequency_results
@@ -423,6 +492,7 @@ class DNSTunnelAnalyzer:
         识别异常会话
         
         综合熵值、长度分布和频率分析结果，识别潜在的DNS隧道会话
+        关键改进：要求多个异常指标同时触发才判定为真正的异常
         
         参数:
             entropy_results: 熵值分析结果
@@ -447,49 +517,93 @@ class DNSTunnelAnalyzer:
             length_data = length_results.get(domain, {})
             frequency_data = frequency_results.get(domain, {})
             
-            # 计算可疑分数
+            # 统计触发的异常指标数量
+            anomaly_indicators = 0
             suspicion_score = 0.0
             suspicion_reasons = []
             
-            # 熵值贡献
-            if entropy_data.get('suspicious', False):
+            # 检查熵值指标
+            has_entropy_anomaly = entropy_data.get('suspicious', False)
+            if has_entropy_anomaly:
+                anomaly_indicators += 1
                 stats = entropy_data.get('stats', {})
+                # 计算熵值贡献分
                 score = stats.get('high_entropy_ratio', 0) * 3.0
                 if stats.get('avg_entropy', 0) > self.entropy_threshold:
                     score += 1.0
                 suspicion_score += score
-                suspicion_reasons.append(f"高熵值 (平均: {stats.get('avg_entropy', 0):.2f}, 高熵比例: {stats.get('high_entropy_ratio', 0)*100:.1f}%)")
+                
+                reason = entropy_data.get('suspicious_reason', '高熵值')
+                suspicion_reasons.append(
+                    f"{reason} (平均: {stats.get('avg_entropy', 0):.2f}, 高熵比例: {stats.get('high_entropy_ratio', 0)*100:.1f}%)"
+                )
             
-            # 长度分布贡献
-            if length_data.get('suspicious', False):
+            # 检查长度分布指标
+            has_length_anomaly = length_data.get('suspicious', False)
+            if has_length_anomaly:
+                anomaly_indicators += 1
                 stats = length_data.get('stats', {})
+                # 计算长度分布贡献分
                 score = 0.0
                 if stats.get('variance', 100) < 5.0:
                     score += 2.0
                 if stats.get('near_max_ratio', 0) > 0.3:
                     score += 1.5
                 suspicion_score += score
-                suspicion_reasons.append(f"异常长度分布 (方差: {stats.get('variance', 0):.2f}, 近最大长度比例: {stats.get('near_max_ratio', 0)*100:.1f}%)")
+                
+                reason = length_data.get('suspicious_reason', '异常长度分布')
+                suspicion_reasons.append(
+                    f"{reason} (方差: {stats.get('variance', 0):.2f}, 近最大长度比例: {stats.get('near_max_ratio', 0)*100:.1f}%)"
+                )
             
-            # 频率贡献
-            if frequency_data.get('suspicious', False):
+            # 检查频率指标
+            has_frequency_anomaly = frequency_data.get('suspicious', False)
+            if has_frequency_anomaly:
+                anomaly_indicators += 1
                 stats = frequency_data.get('stats', {})
+                # 计算频率贡献分
                 score = 0.0
                 if frequency_data.get('queries_per_minute', 0) > self.frequency_threshold:
                     score += 2.0
                 if stats.get('interval_variance', 100) < 0.5:
                     score += 1.5
                 suspicion_score += score
-                suspicion_reasons.append(f"异常查询频率 ({frequency_data.get('queries_per_minute', 0):.1f} 查询/分钟)")
+                
+                reason = frequency_data.get('suspicious_reason', '异常查询频率')
+                suspicion_reasons.append(
+                    f"{reason} ({frequency_data.get('queries_per_minute', 0):.1f} 查询/分钟)"
+                )
             
-            # 判断是否异常
-            is_anomalous = suspicion_score >= 2.0
+            # 关键改进：要求多个异常指标同时触发才判定为真正的异常
+            is_anomalous = False
             
-            if is_anomalous or entropy_data or length_data or frequency_data:
+            # 获取查询数
+            total_queries = 0
+            if entropy_data.get('stats'):
+                total_queries = entropy_data['stats'].get('total_queries', 0)
+            elif length_data.get('stats'):
+                total_queries = length_data['stats'].get('total_queries', 0)
+            
+            # 严格的判定逻辑：
+            # 1. 必须至少需要 required_anomaly_indicators 个指标同时异常
+            # 2. 或者 熵值 + 长度分布 同时异常（这两个组合是DNS隧道最典型的特征）
+            # 3. 单个指标异常即使查询数多也不视为异常（避免误报）
+            
+            # 最严格的模式：必须多个指标同时异常
+            if anomaly_indicators >= self.required_anomaly_indicators:
+                is_anomalous = True
+            elif has_entropy_anomaly and has_length_anomaly:
+                # 熵值 + 长度分布同时异常是DNS隧道的典型特征
+                # 即使只有2个指标，也视为异常
+                is_anomalous = True
+            
+            # 记录所有有分析数据的域名（即使不是异常）
+            if entropy_data or length_data or frequency_data:
                 anomalous_sessions[domain] = {
                     'domain': domain,
                     'suspicion_score': suspicion_score,
                     'suspicion_reasons': suspicion_reasons,
+                    'anomaly_indicator_count': anomaly_indicators,
                     'is_anomalous': is_anomalous,
                     'entropy_analysis': entropy_data,
                     'length_analysis': length_data,
@@ -506,14 +620,72 @@ class DNSTunnelAnalyzer:
         
         return anomalous_sessions
     
+    def _contains_readable_content(self, text: str) -> bool:
+        """
+        检查文本是否包含可读内容
+        
+        参数:
+            text: 输入文本
+            
+        返回:
+            是否包含可读内容
+        """
+        if not text or len(text) < 4:
+            return False
+        
+        # 检查可打印字符比例
+        printable_ratio = self._calculate_printable_ratio(text)
+        if printable_ratio < self.printable_char_ratio:
+            return False
+        
+        # 检查是否包含常见的可读字符模式
+        # 1. 中文字符范围
+        has_chinese = any('\u4e00' <= c <= '\u9fff' for c in text)
+        
+        # 2. 常见英文单词（至少2个连续的小写字母）
+        has_english = bool(re.search(r'[a-z]{2,}', text))
+        
+        # 3. 常见符号（空格、标点等）
+        common_symbols = set(' .,!?@#$%^&*()_+-=[]{}|;:<>/\'\"')
+        has_common_symbols = any(c in common_symbols for c in text)
+        
+        # 4. 数字
+        has_digits = any(c.isdigit() for c in text)
+        
+        # 可读内容判定：
+        # - 有中文字符，且可打印比例高
+        # - 或者有英文单词，且可打印比例高
+        # - 或者有常见符号组合
+        
+        if has_chinese and printable_ratio >= 0.8:
+            return True
+        
+        if has_english and printable_ratio >= 0.85:
+            # 额外检查：是否有常见的英文单词片段
+            common_words = ['the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'had', 'her', 'was', 'one', 'our', 'out', 'day', 'get', 'has', 'him', 'his', 'how', 'its', 'may', 'new', 'now', 'old', 'see', 'two', 'way', 'who', 'boy', 'did', 'own', 'say', 'she', 'too', 'use', 'secret', 'message', 'data', 'tunnel', 'dns', 'http', 'test']
+            text_lower = text.lower()
+            if any(word in text_lower for word in common_words):
+                return True
+            
+            # 或者有足够多的字母字符
+            letter_count = sum(1 for c in text if c.isalpha())
+            if letter_count >= 10 and letter_count / len(text) >= 0.5:
+                return True
+        
+        # 检查是否有连续的可读符号
+        if has_common_symbols and has_digits and printable_ratio >= 0.9:
+            return True
+        
+        return False
+    
     def extract_tunnel_data(self, anomalous_sessions: Dict[str, Dict]) -> Dict[str, Dict]:
         """
         尝试从异常会话中提取隧道传输的原始数据
         
-        DNS隧道通常使用以下编码方式：
-        1. Base64编码（最常见）
-        2. Hex编码
-        3. 自定义编码
+        关键改进：
+        1. 只对真正的异常会话（is_anomalous=True）进行解码
+        2. 使用更严格的可读内容验证
+        3. 移除重复的解码尝试
         
         参数:
             anomalous_sessions: 异常会话分析结果
@@ -526,6 +698,7 @@ class DNSTunnelAnalyzer:
         extracted_data = {}
         
         for domain, session in anomalous_sessions.items():
+            # 关键改进：只对真正的异常会话进行解码
             if not session.get('is_anomalous', False):
                 continue
             
@@ -550,14 +723,15 @@ class DNSTunnelAnalyzer:
                 continue
             
             # 尝试不同的解码方式
+            # 注意：base64url 已经在 _try_base64_decode 中处理，不需要单独尝试
             decoding_attempts = {
                 'base64': self._try_base64_decode,
                 'hex': self._try_hex_decode,
                 'base32': self._try_base32_decode,
-                'base64url': self._try_base64url_decode,
             }
             
             decoded_results = {}
+            seen_results = set()  # 用于去重
             
             # 尝试不同的组合方式
             # 方式1: 连接所有子域名部分
@@ -579,13 +753,24 @@ class DNSTunnelAnalyzer:
                 for comb_name, combined in [('all_parts', combined_all), ('query_order', combined_query_order)]:
                     result = decode_func(combined)
                     if result:
+                        # 关键改进：额外验证可读内容
+                        if not self._contains_readable_content(result):
+                            continue
+                        
+                        # 去重：避免相同的结果被多次记录
+                        result_hash = (decode_name, result[:100])  # 用前100字符去重
+                        if result_hash in seen_results:
+                            continue
+                        seen_results.add(result_hash)
+                        
                         key = f"{decode_name}_{comb_name}"
                         decoded_results[key] = {
                             'decoding_method': decode_name,
                             'combination_method': comb_name,
                             'decoded_data': result,
                             'original_subdomains': all_subdomains[:10],  # 只保存前10个
-                            'subdomain_count': len(all_subdomains)
+                            'subdomain_count': len(all_subdomains),
+                            'printable_ratio': self._calculate_printable_ratio(result)
                         }
             
             if decoded_results:
@@ -599,36 +784,141 @@ class DNSTunnelAnalyzer:
         
         return extracted_data
     
-    def _try_base64_decode(self, data: str) -> Optional[str]:
-        """尝试Base64解码"""
-        # Base64字符集: A-Z, a-z, 0-9, +, /, =
-        # 但在DNS中，+和/可能会被替换
-        for variant in [
-            data,
-            data.replace('-', '+').replace('_', '/'),  # URL安全的Base64
-        ]:
-            # 确保长度是4的倍数
-            padding = 4 - len(variant) % 4
-            if padding != 4:
-                variant += '=' * padding
+    def _calculate_printable_ratio(self, text: str) -> float:
+        """
+        计算文本中可打印字符的比例
+        
+        参数:
+            text: 输入文本
             
-            try:
-                decoded = base64.b64decode(variant)
-                # 尝试以UTF-8解码
-                result = decoded.decode('utf-8', errors='ignore')
-                # 检查是否包含可打印字符
-                if result and any(c.isprintable() or c in '\n\r\t' for c in result):
-                    # 移除不可打印字符
-                    cleaned = ''.join(c for c in result if c.isprintable() or c in '\n\r\t ')
-                    if len(cleaned) > 0:
-                        return cleaned
-            except (binascii.Error, UnicodeDecodeError):
-                continue
+        返回:
+            可打印字符比例 (0.0 - 1.0)
+        """
+        if not text:
+            return 0.0
+        
+        printable_count = sum(1 for c in text if c.isprintable() or c in '\n\r\t ')
+        return printable_count / len(text)
+    
+    def _clean_utf8_string(self, decoded_bytes: bytes) -> Optional[str]:
+        """
+        清理UTF-8解码的字符串，处理末尾可能的多余字节
+        
+        参数:
+            decoded_bytes: 解码后的字节
+            
+        返回:
+            清理后的字符串，如果无效则返回None
+        """
+        try:
+            # 首先尝试完整解码
+            result = decoded_bytes.decode('utf-8')
+            
+            # 检查可打印字符比例
+            ratio = self._calculate_printable_ratio(result)
+            if ratio >= self.printable_char_ratio:
+                # 清理不可打印字符
+                cleaned = ''.join(c for c in result if c.isprintable() or c in '\n\r\t ')
+                if len(cleaned) > 0:
+                    return cleaned
+            
+            # 如果比例不够，尝试移除末尾可能的无效字节
+            # Base64填充问题可能导致末尾有1-2个多余字节
+            for trim_bytes in range(1, min(4, len(decoded_bytes))):
+                try:
+                    trimmed = decoded_bytes[:-trim_bytes]
+                    result = trimmed.decode('utf-8')
+                    ratio = self._calculate_printable_ratio(result)
+                    if ratio >= self.printable_char_ratio:
+                        cleaned = ''.join(c for c in result if c.isprintable() or c in '\n\r\t ')
+                        if len(cleaned) > 0:
+                            return cleaned
+                except (UnicodeDecodeError, UnicodeError):
+                    continue
+            
+            return None
+            
+        except (UnicodeDecodeError, UnicodeError):
+            # 如果完整解码失败，尝试逐字节清理
+            # 使用error='ignore'但更严格地验证
+            result = decoded_bytes.decode('utf-8', errors='ignore')
+            
+            # 检查可打印字符比例
+            ratio = self._calculate_printable_ratio(result)
+            if ratio >= self.printable_char_ratio:
+                cleaned = ''.join(c for c in result if c.isprintable() or c in '\n\r\t ')
+                if len(cleaned) > 0:
+                    return cleaned
+            
+            return None
+    
+    def _is_valid_base64_char(self, c: str) -> bool:
+        """检查字符是否是有效的Base64字符"""
+        valid_chars = set('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=-_')
+        return c in valid_chars
+    
+    def _try_base64_decode(self, data: str) -> Optional[str]:
+        """
+        尝试Base64解码 - 改进版
+        
+        改进：
+        1. 严格的Base64字符验证
+        2. 可打印字符比例过滤
+        3. 处理末尾多余字节问题
+        """
+        # 首先过滤掉非Base64字符（可能是隧道域名的一部分）
+        # 这可以处理类似 "encoded_data.data" 中的 "data" 问题
+        filtered_data = ''.join(c for c in data if self._is_valid_base64_char(c))
+        
+        # 如果过滤后数据太短，可能不是有效的Base64
+        if len(filtered_data) < 4:
+            return None
+        
+        # 尝试不同的变体
+        for variant in [
+            filtered_data,
+            filtered_data.replace('-', '+').replace('_', '/'),  # URL安全的Base64
+        ]:
+            # 移除填充字符以便计算
+            variant_no_pad = variant.rstrip('=')
+            
+            # 尝试不同的填充方式
+            # 由于DNS隧道可能会省略填充，我们需要尝试多种可能
+            for padding_needed in range(4):
+                if padding_needed == 0:
+                    padded = variant_no_pad
+                else:
+                    padded = variant_no_pad + '=' * padding_needed
+                
+                # 确保长度是4的倍数
+                if len(padded) % 4 != 0:
+                    continue
+                
+                try:
+                    # 使用strict模式解码，这样可以检测无效的Base64
+                    decoded = base64.b64decode(padded, validate=True)
+                    
+                    # 清理并验证UTF-8字符串
+                    result = self._clean_utf8_string(decoded)
+                    if result:
+                        return result
+                        
+                except (binascii.Error, UnicodeDecodeError, UnicodeError):
+                    continue
+                
+                # 如果strict模式失败，尝试非strict模式
+                try:
+                    decoded = base64.b64decode(padded)
+                    result = self._clean_utf8_string(decoded)
+                    if result:
+                        return result
+                except (binascii.Error, UnicodeDecodeError, UnicodeError):
+                    continue
         
         return None
     
     def _try_hex_decode(self, data: str) -> Optional[str]:
-        """尝试Hex解码"""
+        """尝试Hex解码 - 改进版"""
         # 检查是否只包含Hex字符
         hex_chars = set('0123456789abcdefABCDEF')
         if not all(c in hex_chars for c in data):
@@ -638,62 +928,62 @@ class DNSTunnelAnalyzer:
         if len(data) % 2 != 0:
             data = data[:-1]
         
+        if len(data) < 2:
+            return None
+        
         try:
             decoded = bytes.fromhex(data)
-            result = decoded.decode('utf-8', errors='ignore')
-            if result and any(c.isprintable() or c in '\n\r\t' for c in result):
-                cleaned = ''.join(c for c in result if c.isprintable() or c in '\n\r\t ')
-                if len(cleaned) > 0:
-                    return cleaned
+            # 使用统一的清理和验证函数
+            result = self._clean_utf8_string(decoded)
+            if result:
+                return result
         except (ValueError, UnicodeDecodeError):
             pass
         
         return None
     
     def _try_base32_decode(self, data: str) -> Optional[str]:
-        """尝试Base32解码"""
+        """尝试Base32解码 - 改进版"""
         # Base32字符集: A-Z, 2-7, =
-        for variant in [
-            data.upper(),
-        ]:
+        # 过滤有效字符
+        valid_chars = set('ABCDEFGHIJKLMNOPQRSTUVWXYZ234567=')
+        filtered = ''.join(c for c in data.upper() if c in valid_chars)
+        
+        if len(filtered) < 8:
+            return None
+        
+        # 尝试不同的填充方式
+        for padding_needed in range(8):
+            if padding_needed == 0:
+                padded = filtered.rstrip('=')
+            else:
+                padded = filtered.rstrip('=') + '=' * padding_needed
+            
             # 确保长度是8的倍数
-            padding = 8 - len(variant) % 8
-            if padding != 8:
-                variant += '=' * padding
+            if len(padded) % 8 != 0:
+                continue
             
             try:
-                decoded = base64.b32decode(variant)
-                result = decoded.decode('utf-8', errors='ignore')
-                if result and any(c.isprintable() or c in '\n\r\t' for c in result):
-                    cleaned = ''.join(c for c in result if c.isprintable() or c in '\n\r\t ')
-                    if len(cleaned) > 0:
-                        return cleaned
-            except (binascii.Error, UnicodeDecodeError):
+                decoded = base64.b32decode(padded)
+                result = self._clean_utf8_string(decoded)
+                if result:
+                    return result
+            except (binascii.Error, UnicodeDecodeError, UnicodeError):
                 continue
         
         return None
     
     def _try_base64url_decode(self, data: str) -> Optional[str]:
-        """尝试URL安全的Base64解码"""
+        """
+        尝试URL安全的Base64解码
+        注意：这个函数现在主要是为了向后兼容
+        实际上 _try_base64_decode 已经处理了URL安全的变体
+        """
         # 替换URL安全字符
-        data = data.replace('-', '+').replace('_', '/')
+        processed = data.replace('-', '+').replace('_', '/')
         
-        # 确保长度是4的倍数
-        padding = 4 - len(data) % 4
-        if padding != 4:
-            data += '=' * padding
-        
-        try:
-            decoded = base64.b64decode(data)
-            result = decoded.decode('utf-8', errors='ignore')
-            if result and any(c.isprintable() or c in '\n\r\t' for c in result):
-                cleaned = ''.join(c for c in result if c.isprintable() or c in '\n\r\t ')
-                if len(cleaned) > 0:
-                    return cleaned
-        except (binascii.Error, UnicodeDecodeError):
-            pass
-        
-        return None
+        # 委托给 _try_base64_decode（它有更完善的处理）
+        return self._try_base64_decode(processed)
     
     def run_analysis(self, pcap_path: str) -> Dict:
         """
@@ -733,7 +1023,10 @@ class DNSTunnelAnalyzer:
             'unique_domains': len(self.domain_sessions),
             'thresholds': {
                 'entropy_threshold': self.entropy_threshold,
-                'frequency_threshold': self.frequency_threshold
+                'frequency_threshold': self.frequency_threshold,
+                'min_query_threshold': self.min_query_threshold,
+                'printable_char_ratio': self.printable_char_ratio,
+                'required_anomaly_indicators': self.required_anomaly_indicators
             },
             'entropy_analysis': entropy_results,
             'length_analysis': length_results,
@@ -797,6 +1090,9 @@ class DNSTunnelAnalyzer:
         print(f"\n分析阈值:")
         print(f"  熵值阈值: {results['thresholds']['entropy_threshold']}")
         print(f"  频率阈值: {results['thresholds']['frequency_threshold']} 查询/分钟")
+        print(f"  最低查询数门槛: {results['thresholds']['min_query_threshold']}")
+        print(f"  可打印字符比例阈值: {results['thresholds']['printable_char_ratio'] * 100:.0f}%")
+        print(f"  需要的异常指标数: {results['thresholds']['required_anomaly_indicators']}")
         
         # 异常会话摘要
         anomalous = results.get('anomalous_sessions', {})
@@ -868,10 +1164,13 @@ def main():
   python dns_tunnel_analyzer.py -i capture.pcap -o result.json
   
   # 自定义阈值
-  python dns_tunnel_analyzer.py -i capture.pcap -o result.json -e 3.0 -f 5.0
+  python dns_tunnel_analyzer.py -i capture.pcap -o result.json -e 3.8 -f 15.0
   
-  # 详细输出
-  python dns_tunnel_analyzer.py -i capture.pcap -o result.json -v
+  # 更严格的检测（需要3个异常指标同时触发）
+  python dns_tunnel_analyzer.py -i capture.pcap -o result.json --required-indicators 3
+  
+  # 调整可打印字符比例过滤
+  python dns_tunnel_analyzer.py -i capture.pcap -o result.json --printable-ratio 0.8
         '''
     )
     
@@ -879,10 +1178,16 @@ def main():
                         help='输入的PCAP文件路径')
     parser.add_argument('-o', '--output', required=True,
                         help='输出的JSON结果文件路径')
-    parser.add_argument('-e', '--entropy-threshold', type=float, default=3.5,
-                        help='熵值阈值（默认: 3.5），高于此值视为可疑')
-    parser.add_argument('-f', '--frequency-threshold', type=float, default=10.0,
-                        help='频率阈值（默认: 10.0 查询/分钟），高于此值视为可疑')
+    parser.add_argument('-e', '--entropy-threshold', type=float, default=3.8,
+                        help='熵值阈值（默认: 3.8），高于此值视为可疑')
+    parser.add_argument('-f', '--frequency-threshold', type=float, default=15.0,
+                        help='频率阈值（默认: 15.0 查询/分钟），高于此值视为可疑')
+    parser.add_argument('-m', '--min-queries', type=int, default=2,
+                        help='最低查询数门槛（默认: 2），低于此数不判断异常')
+    parser.add_argument('-p', '--printable-ratio', type=float, default=0.7,
+                        help='可打印字符比例阈值（默认: 0.7），低于此值的解码结果被忽略')
+    parser.add_argument('-r', '--required-indicators', type=int, default=2,
+                        help='需要同时触发的异常指标数量（默认: 2），更严格的检测')
     parser.add_argument('-v', '--verbose', action='store_true',
                         help='显示详细分析信息')
     
@@ -897,7 +1202,10 @@ def main():
         # 创建分析器
         analyzer = DNSTunnelAnalyzer(
             entropy_threshold=args.entropy_threshold,
-            frequency_threshold=args.frequency_threshold
+            frequency_threshold=args.frequency_threshold,
+            min_query_threshold=args.min_queries,
+            printable_char_ratio=args.printable_ratio,
+            required_anomaly_indicators=args.required_indicators
         )
         
         # 执行分析
